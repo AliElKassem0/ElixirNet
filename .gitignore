@@ -1,4 +1,12 @@
+# Environment
 .venv/
+__pycache__/
+*.pyc
+
+# Datasets, training runs and weights
 data/
 runs/
 *.pt
+
+# OS
+.DS_Store

@@ -1,124 +1,146 @@
 # ElixirNet
 
-A vision-based AI that learns to play *Clash Royale* from match recordings. It
-watches a match, recognizes every unit on the field, reconstructs what each
-player did, and learns to imitate a pro's card choices and placements.
+Learning to play *Clash Royale* from match recordings. ElixirNet detects every
+unit on the field, reconstructs the card placements each player made, and trains
+a policy that imitates expert card choice and placement.
+
+<p align="center">
+  <img src="assets/demo_frame.png" width="360" alt="Detector output on a match frame">
+</p>
 
 > Not affiliated with, endorsed, or sponsored by Supercell. *Clash Royale* is a
-> trademark of Supercell. This is a personal machine-learning project built for
-> learning and portfolio purposes. It is never connected to the live game.
+> trademark of Supercell. This is a personal research project and never
+> interacts with the live game.
 
-## What it does
-
-The project is a full pipeline from raw match frames to a decision model:
+## Pipeline
 
 ```
-match frames ──► detector ──► per-frame units ──► move extractor ──► decision model
-   (eyes)      (YOLO11n)        (positions)        (card + where)     (imitation)
+frames ──► detector ──► unit positions ──► move extraction ──► policy
+           YOLO11n                          card, side, tile    card + placement
 ```
 
-1. **Eyes** — an object detector finds and labels all 155 unit/tower/HUD types in a frame.
-2. **Moves** — tracks appearances across frames to log every card placement (card, side, tile, time).
-3. **Brain** — an imitation model that, given the board + elixir + hand, predicts which card a pro plays and where.
-4. **Demo** — overlays the detector's output on a real match video.
+| Stage | Module | Description |
+|---|---|---|
+| Detection | `elixirnet.detection` | YOLO11n trained on 155 unit, tower and HUD classes |
+| Moves | `elixirnet.moves` | Turns per-frame detections into a log of card placements |
+| Policy | `elixirnet.policy` | Predicts the card an expert plays and where, from board state, elixir and hand |
 
 ## Results
 
-| Component | Metric | Result | Baseline |
+| Model | Metric | Score | Baseline |
 |---|---|---|---|
-| Detector (YOLO11n, 155 classes) | mAP50 | **0.827** | — |
-| Detector | mAP50-95 | 0.61 | — |
-| Decision – card choice (10 cards) | top-3 accuracy | **0.73** | 0.10 random |
-| Decision – card choice | top-1 accuracy | 0.28 | 0.10 random |
-| Decision – placement | mean tile error | **5.63** | 6.19 (per-card average) |
+| Detector | mAP50 | **0.827** | |
+| Detector | mAP50-95 | 0.61 | |
+| Card choice (10 cards) | top-3 accuracy | **0.73** | 0.10 (chance) |
+| Card choice | top-1 accuracy | 0.28 | 0.10 (chance) |
+| Placement | mean tile error | **5.63** | 6.19 (per-card mean) |
 
-Honest reading of these numbers:
+Common units (towers, Musketeer, Hog Rider, Ice Golem, Skeletons) reach
+0.88–1.00 AP; rare cards with few training examples are much weaker.
 
-- The **detector is strong** and the core win of the project. Common units
-  (towers, Musketeer, Hog Rider, Ice Golem, Skeletons) score 0.88–1.00; rare
-  cards with only a handful of examples score poorly, as expected.
-- The **decision model works but is modest**. Card choice is inherently
-  multi-optimal (several reasonable plays at any moment), so top-3 is the fair
-  metric: the pro's actual card is in the model's top 3 picks ~73% of the time.
-- Placement beats a "just use the card's usual spot" baseline only once elixir
-  and hand are added as inputs — a concrete demonstration that those features
-  carry the signal.
+Card choice is usually not a single right answer, since several plays can be
+reasonable in a given state, so top-3 accuracy is the more meaningful number.
+The placement model only beats the per-card baseline once elixir and hand are
+included as features.
 
-### Known limitation: domain gap
+**Domain gap.** The detector is trained on phone recordings. On 480p esports
+broadcasts (different skins, overlays, lower resolution) accuracy drops sharply,
+with misclassified towers and missed small troops. Closing that gap would need
+fine-tuning on broadcast frames.
 
-The detector is trained on **phone-recorded** footage. Run on a **480p esports
-broadcast** (different card skins, overlays, lower resolution) it degrades badly
-— misclassifying towers and missing small troops. Fixing this would require
-fine-tuning on broadcast frames. This is a textbook domain-generalization gap and
-is documented here rather than hidden.
-
-## How to run
-
-Setup (macOS, Apple Silicon):
+## Setup
 
 ```bash
-python3 -m venv .venv && source .venv/bin/activate
-pip install torch torchvision ultralytics opencv-python numpy
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
 ```
 
-Train the detector (downloads the detection dataset first):
+Datasets go in `data/`:
 
 ```bash
-cd data && git clone https://github.com/wty-yy/Clash-Royale-Detection-Dataset && cd ..
-python src/convert_katacr.py                      # KataCR labels -> YOLO format
+git clone https://github.com/wty-yy/Clash-Royale-Detection-Dataset data/Clash-Royale-Detection-Dataset
+git clone https://github.com/wty-yy/Clash-Royale-Replay-Dataset data/Clash-Royale-Replay-Dataset
+```
+
+All commands are run from the repository root.
+
+## Usage
+
+### Detector
+
+```bash
+python -m elixirnet.detection.convert_katacr
 yolo detect train data=data/yolo/cr.yaml model=yolo11n.pt epochs=50 imgsz=896 device=mps name=cr_v1
 ```
 
-Build and train the decision model (downloads the replay dataset first):
+### Policy
 
 ```bash
-cd data && git clone https://github.com/wty-yy/Clash-Royale-Replay-Dataset && cd ..
-python src/build_dataset_rl.py                    # 347 replays -> ~15k state/action pairs
-python src/train_rl.py                            # card head + position head
+python -m elixirnet.policy.build_replay_dataset
+python -m elixirnet.policy.train
 ```
 
-Make the demo video:
+The replay set yields about 15k state/action pairs from 347 matches.
+
+### Move extraction
 
 ```bash
-python src/annotate_frames.py \
+python -m elixirnet.moves.extract_moves \
   --frames data/Clash-Royale-Detection-Dataset/images/part2/OYASSU_20210528_episodes/1 \
-  --weights runs/detect/cr_v1/weights/best.pt --out demo.mp4
+  --source model
 ```
 
-## Project layout
+Use `--source labels` to run on ground-truth annotations instead of detector output.
+To work from your own recordings, put them in `data/raw_videos/` and run
+`python -m elixirnet.moves.extract_frames` first.
 
-```
-src/
-  extract_frames.py      video -> frames
-  convert_katacr.py      KataCR detection labels -> YOLO format
-  extract_moves.py       frames -> moves.csv (card placements)
-  build_dataset.py       moves -> (board -> card) pairs        [v1, label-based]
-  train_decision.py      MLP on the v1 dataset                  [data-starved]
-  build_dataset_rl.py    replay trajectories -> state/action    [with elixir+hand]
-  train_rl.py            card head + position head              [main decision model]
-  annotate_frames.py     detector demo over a frame folder
-  annotate_video.py      detector demo over a video (with arena crop)
+### Demo video
+
+```bash
+python -m elixirnet.detection.annotate \
+  --frames data/Clash-Royale-Detection-Dataset/images/part2/OYASSU_20210528_episodes/1 \
+  --out demo.mp4
 ```
 
-## Tech stack
+Pass `--video <file>` (optionally with `--crop x1,y1,x2,y2`) to annotate a video instead.
 
-Python, PyTorch (Metal/MPS), Ultralytics YOLO11, OpenCV, NumPy. Developed on a
-MacBook Pro (M5). Detector trained in ~6 h on the laptop GPU.
+## Project structure
 
-## Data & credits
+```
+elixirnet/
+├── common.py                    paths, arena grid, class-name helpers
+├── detection/
+│   ├── convert_katacr.py        KataCR labels -> YOLO dataset
+│   └── annotate.py              draw detections on frames or video
+├── moves/
+│   ├── extract_frames.py        sample frames from recordings
+│   └── extract_moves.py         detections -> card placement log
+└── policy/
+    ├── model.py                 MLP and training utilities
+    ├── build_replay_dataset.py  expert replays -> state/action pairs
+    └── train.py                 card and placement models
+assets/                          demo video and frame
+```
 
-This project builds directly on the open-source datasets and research of
-**wty-yy (KataCR)**:
+## Stack
 
-- [Clash-Royale-Detection-Dataset](https://github.com/wty-yy/Clash-Royale-Detection-Dataset) — MIT
-- [Clash-Royale-Replay-Dataset](https://github.com/wty-yy/Clash-Royale-Replay-Dataset) — expert trajectories (no license stated; used here for personal research)
-- Paper: *Playing Non-Embedded Card-Based Games with Reinforcement Learning* (arXiv:2504.04783)
+Python, PyTorch (MPS), Ultralytics YOLO11, OpenCV, NumPy. Trained on an Apple
+M5 MacBook Pro; the detector took about 6 hours.
 
-Detector architecture from [Ultralytics YOLO11](https://github.com/ultralytics/ultralytics).
+## Acknowledgements
 
-## What I'd do next
+Built on the datasets and research from **wty-yy (KataCR)**:
 
-- Read elixir and hand straight from phone footage (OCR + hand-slot classifier) to run the full pipeline on any recording.
-- Fine-tune the detector on a few hundred broadcast frames to close the domain gap.
-- Move from imitation to offline RL using the per-step rewards in the replay dataset.
-- Collect more decks so the decision model generalizes beyond the two archetypes it was trained on.
+- [Clash-Royale-Detection-Dataset](https://github.com/wty-yy/Clash-Royale-Detection-Dataset) (MIT)
+- [Clash-Royale-Replay-Dataset](https://github.com/wty-yy/Clash-Royale-Replay-Dataset) (no license specified; used for non-commercial research)
+- *Playing Non-Embedded Card-Based Games with Reinforcement Learning* (arXiv:2504.04783)
+
+Detector architecture: [Ultralytics YOLO11](https://github.com/ultralytics/ultralytics).
+
+## Roadmap
+
+- Read elixir and hand directly from footage (OCR and a hand-slot classifier) so the full pipeline runs on any recording
+- Fine-tune the detector on broadcast frames
+- Move from imitation learning to offline RL using the per-step rewards in the replay data
+- Train on more decks; the current policy has only seen two archetypes
